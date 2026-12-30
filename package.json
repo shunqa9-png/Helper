@@ -1,16 +1,5 @@
 {
-  "name": "zohir-helper-bot",
-  "version": "1.0.0",
-  "description": "Telegram group helper, market, calculator and games bot",
-  "main": "src/index.js",
-  "scripts": {"start": "node src/index.js"},
-  "engines": {"node": ">=20"},
-  "dependencies": {
-    "axios": "^1.7.9",
-    "dotenv": "^16.4.7",
-    "mathjs": "^14.2.1",
-    "node-cron": "^3.0.3",
-    "pg": "^8.13.1",
-    "telegraf": "^4.16.3"
-  }
+  "name":"tenero-help-bot","version":"2.0.0","main":"src/index.js",
+  "scripts":{"start":"node src/index.js"},"engines":{"node":">=20"},
+  "dependencies":{"dotenv":"^16.4.7","mathjs":"^14.2.1","pg":"^8.13.1","telegraf":"^4.16.3"}
 }

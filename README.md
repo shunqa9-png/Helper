@@ -1,33 +1,16 @@
-# Zohir Helper Bot
+# TENERO HELP BOT
+Node.js + Telegraf + PostgreSQL. Group helper and calculator only.
 
-Telegram group helper bot: moderation, live reference market quotes, calculator, owner broadcast, sticker collection, polls and mini-games.
+## Render
+Deploy as a Web Service using `npm install` and `npm start`. Add all variables from `.env.example`.
+`DATABASE_URL` must be copied from Neon/Render PostgreSQL; never type a placeholder hostname.
+Set `DB_SSL=true` for Neon. Use the database provider's pooled or direct connection string as instructed by that provider.
 
-## Deploy
-1. Create a bot with @BotFather and copy its token.
-2. Create a PostgreSQL database (Render PostgreSQL).
-3. Upload this project to GitHub.
-4. Create a Render **Background Worker** from the repository.
-5. Set environment variables from `.env.example`.
-6. Deploy, then add the bot to a group and promote it with the permissions it needs:
-   - Delete messages
-   - Ban users
-   - Pin messages
-   - Manage topics (optional)
-7. Send `/start` to the bot privately. The owner ID must be a numeric Telegram user ID.
-
-## Commands
-- `/help` — command list
-- `/ban`, `/kick`, `/mute 10m`, `/unmute`, `/warn`, `/warnings`
-- `/pin`, `/unpin`, `/purge 10`
-- `/lock`, `/unlock`, `/slowmode 10`
-- `/market`, or write `1 ton`, `10 usd`, `50 stars`
-- `/game` — open mini-game lobby
-- `/addsticker` replying to a sticker — save it
-- `/pollnow` — create a fun poll
-- Owner private commands: `/panel`, `/broadcast`, `/setnews`
-
-## Notes
-- Never publish your bot token or DATABASE_URL.
-- Telegram bot permissions and group privacy settings can limit commands.
-- Market values are indicative estimates, not payment quotes. TON/USD/RUB are fetched from public market data; Stars uses `STAR_UZS` because there is no single official public cash exchange rate.
-- This starter does not include abusive targeted harassment, unsolicited admin demotion, or random member kicking. Games use voluntary participation.
+## Telegram
+In @BotFather: `/setprivacy` -> choose bot -> Disable.
+Add bot to group and promote it with Delete messages, Ban users, Restrict members, Pin messages.
+For `.admin` / `.unadmin`, also grant Promote members.
+Commands use reply to target: `.ban`, `.unban`, `.warn`, `.unwarn`, `.mute`, `.mute 1m`, `.mute 1h`, `.unmute`, `.pin`, `.unpin`, `.admin`, `.unadmin`, `.info`, `.admins`, `.report`, `.help`.
+Calculator: write `1+1`, `(20*5)/2`, `sqrt(144)`, `2^8`.
+Owner: send `/Admin` privately. `/setnews @channel` sets news link. Owner broadcast supports a copied message to chats/users the bot has seen, subject to Telegram restrictions.
+Join date is available only for join events observed after bot setup; Telegram does not reveal historical join dates.

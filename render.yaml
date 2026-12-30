@@ -1,12 +1,15 @@
 services:
-  - type: worker
-    name: zohir-helper-bot
+  - type: web
+    name: tenero-help-bot
     runtime: node
-    plan: starter
+    plan: free
     buildCommand: npm install
     startCommand: npm start
+    healthCheckPath: /health
     envVars:
       - key: BOT_TOKEN
+        sync: false
+      - key: BOT_USERNAME
         sync: false
       - key: OWNER_ID
         sync: false
@@ -16,3 +19,5 @@ services:
         sync: false
       - key: DB_SSL
         value: "true"
+      - key: NEWS_CHANNEL
+        sync: false
