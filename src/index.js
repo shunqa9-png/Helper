@@ -2,887 +2,762 @@ require("dotenv").config();
 
 const http = require("node:http");
 const { Telegraf, Markup } = require("telegraf");
+const { Pool } = require("pg");
 const { evaluate } = require("mathjs");
-const { pool, initDb } = require("./db");
 
-for (const k of ["BOT_TOKEN", "OWNER_ID", "DATABASE_URL"]) {
-  if (!process.env[k]) throw Error("Missing " + k);
+const REQUIRED = ["BOT_TOKEN", "OWNER_ID", "DATABASE_URL"];
+for (const key of REQUIRED) {
+  if (!process.env[key]) throw new Error("Missing environment variable: " + key);
 }
 
 const bot = new Telegraf(process.env.BOT_TOKEN);
 const OWNER = String(process.env.OWNER_ID);
-const OWNERNAME = process.env.OWNER_USERNAME || "x7fan";
+const OWNERNAME = (process.env.OWNER_USERNAME || "x7fan").replace(/^@/, "");
 const BOTNAME = (process.env.BOT_USERNAME || "").replace(/^@/, "");
+const NEWS_URL = process.env.NEWS_URL || "https://t.me/itfoq_market";
 
-const pending = new Set();
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized: false },
+  connectionTimeoutMillis: 15000,
+  idleTimeoutMillis: 30000
+});
 
-const esc = s =>
-  String(s ?? "").replace(/[&<>"]/g, c => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;"
-  }[c]));
+const pendingBroadcast = new Set();
+const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+}[ch]));
 
-const link = (id, n) =>
-  `<a href="tg://user?id=${id}">${esc(n || "A'zo")}</a>`;
+const mention = (id, name) =>
+  `<a href="tg://user?id=${Number(id)}">${esc(name || "A'zo")}</a>`;
 
-const isOwner = c => String(c.from?.id) === OWNER;
+const isOwner = ctx => String(ctx.from?.id) === OWNER;
+const chatIsGroup = ctx => ["group", "supergroup"].includes(ctx.chat?.type);
 
-async function saveUser(c) {
-  if (!c.from) return;
+async function dbInit() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users_seen (
+      user_id TEXT PRIMARY KEY,
+      username TEXT,
+      first_name TEXT,
+      seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS groups_seen (
+      chat_id TEXT PRIMARY KEY,
+      title TEXT,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      added_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS user_cache (
+      chat_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      username TEXT,
+      first_name TEXT,
+      PRIMARY KEY(chat_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS warnings (
+      id BIGSERIAL PRIMARY KEY,
+      chat_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      reason TEXT DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS joins (
+      chat_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY(chat_id, user_id)
+    );
+  `);
+}
 
+async function saveUser(ctx) {
+  if (!ctx.from) return;
   await pool.query(
-    `INSERT INTO users_seen(user_id,username,first_name)
-     VALUES($1,$2,$3)
+    `INSERT INTO users_seen(user_id, username, first_name, seen_at)
+     VALUES($1,$2,$3,NOW())
      ON CONFLICT(user_id) DO UPDATE SET
-     username=EXCLUDED.username,
-     first_name=EXCLUDED.first_name`,
-    [
-      String(c.from.id),
-      c.from.username || null,
-      c.from.first_name || ""
-    ]
+       username=EXCLUDED.username,
+       first_name=EXCLUDED.first_name,
+       seen_at=NOW()`,
+    [String(ctx.from.id), ctx.from.username || null, ctx.from.first_name || ""]
   );
 }
 
-async function saveGroup(c) {
-  if (c.chat?.type === "private") return;
-
+async function saveGroup(ctx) {
+  if (!chatIsGroup(ctx)) return;
   await pool.query(
-    `INSERT INTO groups_seen(chat_id,title)
-     VALUES($1,$2)
-     ON CONFLICT(chat_id) DO UPDATE SET
-     title=EXCLUDED.title,active=TRUE`,
-    [String(c.chat.id), c.chat.title || "Guruh"]
+    `INSERT INTO groups_seen(chat_id,title,active)
+     VALUES($1,$2,TRUE)
+     ON CONFLICT(chat_id) DO UPDATE SET title=EXCLUDED.title,active=TRUE`,
+    [String(ctx.chat.id), ctx.chat.title || "Guruh"]
   );
 }
 
-async function admin(c) {
-  try {
-    const x = await c.telegram.getChatMember(
-      c.chat.id,
-      c.from.id
-    );
+async function cacheMember(chatId, user) {
+  if (!user?.id) return;
+  await pool.query(
+    `INSERT INTO user_cache(chat_id,user_id,username,first_name)
+     VALUES($1,$2,$3,$4)
+     ON CONFLICT(chat_id,user_id) DO UPDATE SET
+       username=EXCLUDED.username, first_name=EXCLUDED.first_name`,
+    [String(chatId), String(user.id), user.username || null, user.first_name || ""]
+  );
+}
 
-    return ["creator", "administrator"].includes(x.status);
+async function isGroupAdmin(ctx, userId = ctx.from?.id) {
+  try {
+    const member = await ctx.telegram.getChatMember(ctx.chat.id, userId);
+    return ["creator", "administrator"].includes(member.status);
   } catch {
     return false;
   }
 }
 
-async function botAdmin(c) {
+async function botIsAdmin(ctx) {
   try {
-    const x = await c.telegram.getChatMember(
-      c.chat.id,
-      c.botInfo.id
-    );
-
-    return ["creator", "administrator"].includes(x.status);
+    const member = await ctx.telegram.getChatMember(ctx.chat.id, ctx.botInfo.id);
+    return ["creator", "administrator"].includes(member.status);
   } catch {
     return false;
   }
 }
 
-async function gate(c) {
-  if (!await admin(c)) {
-    await c.reply("⛔ Bu buyruq faqat adminlar uchun.");
+async function requireAdmin(ctx, needBot = true) {
+  if (!(await isGroupAdmin(ctx))) {
+    await ctx.reply("⛔ Bu buyruq faqat guruh adminlari uchun.");
     return false;
   }
-
-  if (!await botAdmin(c)) {
-    await c.reply(
-      "⚠️ Meni administrator qiling va kerakli huquqlarni bering."
-    );
+  if (needBot && !(await botIsAdmin(ctx))) {
+    await ctx.reply("⚠️ Botni administrator qiling va kerakli huquqlarni bering.");
     return false;
   }
-
   return true;
 }
 
-async function warnCount(chat, id) {
-  const r = await pool.query(
-    `SELECT COUNT(*)::int n
-     FROM warnings
-     WHERE chat_id=$1 AND user_id=$2`,
-    [String(chat), String(id)]
+async function countWarnings(chatId, userId) {
+  const result = await pool.query(
+    "SELECT COUNT(*)::int AS count FROM warnings WHERE chat_id=$1 AND user_id=$2",
+    [String(chatId), String(userId)]
   );
-
-  return r.rows[0].n;
+  return result.rows[0].count;
 }
 
-function target(c) {
-  const reply = c.message?.reply_to_message;
+function parseTarget(ctx) {
+  const msg = ctx.message || ctx.callbackQuery?.message;
+  const replied = msg?.reply_to_message?.from;
+  if (replied) return replied;
 
-  if (reply?.from) return reply.from;
-
-  for (const e of c.message?.entities || []) {
-    if (e.type === "text_mention" && e.user) return e.user;
+  const entities = msg?.entities || [];
+  for (const entity of entities) {
+    if (entity.type === "text_mention" && entity.user) return entity.user;
   }
 
-  const a = (c.message?.text || "")
-    .trim()
-    .split(/\s+/)
-    .slice(1);
+  const parts = String(msg?.text || "").trim().split(/\s+/).slice(1);
+  const id = parts.find(part => /^\d{5,}$/.test(part));
+  if (id) return { id: Number(id), first_name: "A'zo" };
 
-  const id = a.find(x => /^\d{5,}$/.test(x));
-
-  if (id) {
-    return {
-      id: Number(id),
-      first_name: "A'zo"
-    };
-  }
-
-  const un = a.find(x => /^@?[A-Za-z0-9_]{5,32}$/.test(x));
-
-  return un ? {
-    username: un.replace(/^@/, "")
-  } : null;
-}
-
-async function getTarget(c) {
-  const t = target(c);
-
-  if (!t) return null;
-  if (t.id) return t;
-
-  if (t.username) {
-    const r = await pool.query(
-      `SELECT user_id,username,first_name
-       FROM user_cache
-       WHERE chat_id=$1 AND LOWER(username)=LOWER($2)
-       LIMIT 1`,
-      [String(c.chat.id), t.username]
-    );
-
-    if (r.rows[0]) {
-      return {
-        id: Number(r.rows[0].user_id),
-        username: r.rows[0].username,
-        first_name: r.rows[0].first_name
-      };
-    }
-  }
-
+  const username = parts.find(part => /^@?[A-Za-z0-9_]{5,32}$/.test(part));
+  if (username) return { username: username.replace(/^@/, "") };
   return null;
 }
 
-const help = `
-<b>🛡 TENERO HELP BOT</b>
+async function resolveTarget(ctx) {
+  const target = parseTarget(ctx);
+  if (!target) return null;
+  if (target.id) return target;
+
+  const result = await pool.query(
+    `SELECT user_id,username,first_name FROM user_cache
+     WHERE chat_id=$1 AND LOWER(username)=LOWER($2) LIMIT 1`,
+    [String(ctx.chat.id), target.username]
+  );
+  if (!result.rows[0]) return null;
+  return {
+    id: Number(result.rows[0].user_id),
+    username: result.rows[0].username,
+    first_name: result.rows[0].first_name
+  };
+}
+
+const helpText = `
+<b>🛡 TENERO HELP BOT — BUYRUQLAR</b>
 
 <b>Moderatsiya</b>
+<code>.ban</code> — guruhdan bloklash
+<code>.unban</code> — blokdan chiqarish
+<code>.kick</code> — guruhdan chiqarish
+<code>.warn</code> — ogohlantirish (3 ta = 10 soat mute)
+<code>.unwarn</code> — oxirgi warnni olib tashlash
+<code>.mute</code> — muddatsiz mute
+<code>.mute 1m</code> — 1 minut mute
+<code>.mute 1h</code> — 1 soat mute
+<code>.unmute</code> — muteni bekor qilish
+<code>.pin</code> / <code>.unpin</code> — xabarni qadash/olish
+<code>.admin</code> — admin qilish
+<code>.admin x7</code> — admin va maxsus teg
+<code>.unadmin</code> — adminlikdan olish
+<code>.del</code> — reply qilingan xabarni o'chirish
+<code>.del flood</code> — sabab ko'rsatib o'chirish
+<code>.info</code> — a'zo ma'lumoti
 
-<code>.ban</code> — Ban
-<code>.unban</code> — Unban
-<code>.warn</code> — Ogohlantirish
-<code>.unwarn</code> — Warnni olish
-<code>.mute</code> — Muddatsiz mute
-<code>.mute 1m</code> — 1 minut
-<code>.mute 1h</code> — 1 soat
-<code>.unmute</code> — Mute olish
-
-<code>.pin</code> — Xabar qadash
-<code>.unpin</code> — Pin olish
-<code>.admin</code> — Admin qilish
-<code>.admin x7</code> — Teg bilan admin
-<code>.unadmin</code> — Adminlikni olish
-
-<code>.del</code> — Xabarni o'chirish
-<code>.del flut</code> — Sabab bilan o'chirish
-
-<code>.info</code> — A'zo ma'lumoti
-<code>.admins</code> — Adminlarni ogohlantirish
-<code>@admins</code> — Yordam so'rash
+<b>Yordam</b>
+<code>@admins yordam kerak</code> — guruh adminlari va ownerga xabar
+<code>.admins</code> — adminlar haqida xabar
 
 <b>Kalkulyator</b>
+Guruhga <code>1+1</code>, <code>(20*5)/2</code>, <code>sqrt(144)</code> deb yozing.
+Natijani xabaringizga reply qilib chiqaraman.
 
-<code>1+1</code>
-<code>(20*5)/2</code>
-<code>sqrt(144)</code>
-<code>2^8</code>
-`;
+<i>Moderatsiya buyruqlarida nishon a'zoning xabariga reply qiling yoki avval guruhda yozgan @username/ID sini kiriting.</i>`;
 
-const startKeys = () =>
-  Markup.inlineKeyboard([
-    [
-      Markup.button.url(
-        "➕ Guruhga qo'shish",
-        `https://t.me/${BOTNAME}?startgroup=true`
-      )
-    ],
-    [
-      Markup.button.callback("📚 Buyruqlar", "help")
-    ],
-    [
-      Markup.button.callback("📰 Yangiliklar", "news"),
-      Markup.button.url(
-        "👨‍💻 Dasturchi",
-        `https://t.me/${OWNERNAME}`
-      )
-    ]
+function startKeyboard() {
+  const buttons = [];
+  if (BOTNAME) {
+    buttons.push([Markup.button.url("➕ Guruhga qo'shish", `https://t.me/${BOTNAME}?startgroup=true`)]);
+  }
+  buttons.push([Markup.button.callback("📚 Buyruqlar", "show_help")]);
+  buttons.push([
+    Markup.button.url("📰 Yangiliklar", NEWS_URL),
+    Markup.button.url("👨‍💻 Dasturchi", `https://t.me/${OWNERNAME}`)
   ]);
+  return Markup.inlineKeyboard(buttons);
+}
 
-bot.start(async c => {
-  await saveUser(c);
-
-  await c.reply(
-    `👋 <b>Salom! Men TENERO HELP BOT — guruh nazoratchisiman.</b>
-
-Meni guruhingizga qo'shib, administrator huquqlarini bering.
-
-Guruhingizni tartibda saqlash va boshqarishda yordam beraman.
-
-👑 Owner: @${esc(OWNERNAME)}
-
-👇 Tugmalardan foydalaning.`,
-    {
-      parse_mode: "HTML",
-      ...startKeys()
-    }
+bot.start(async ctx => {
+  await saveUser(ctx);
+  await ctx.reply(
+    `👋 <b>Salom! Men TENERO HELP BOT — guruh nazoratchisiman.</b>\n\n` +
+    `Meni guruhingizga qo'shing va administrator huquqlarini bering. ` +
+    `Guruhingizni tartibli boshqarishga yordam beraman.\n\n` +
+    `👑 Owner: @${esc(OWNERNAME)}\n\n👇 Tugmalardan foydalaning.`,
+    { parse_mode: "HTML", ...startKeyboard() }
   );
 });
 
-bot.action("help", async c => {
-  await c.answerCbQuery();
-  await c.reply(help, { parse_mode: "HTML" });
+bot.action("show_help", async ctx => {
+  await ctx.answerCbQuery();
+  await ctx.reply(helpText, { parse_mode: "HTML" });
 });
 
-bot.action("news", async c => {
-  await c.answerCbQuery();
+bot.command("help", ctx => ctx.reply(helpText, { parse_mode: "HTML" }));
+bot.command("commands", ctx => ctx.reply(helpText, { parse_mode: "HTML" }));
 
-  await c.reply(
-    "📰 Yangiliklar: https://t.me/itfoq_market"
-  );
-});
-
-bot.command("help", c =>
-  c.reply(help, { parse_mode: "HTML" })
-);
-
-bot.on("my_chat_member", async c => {
-  if (c.chat.type === "private") return;
-
-  const status = c.update.my_chat_member.new_chat_member.status;
-
+bot.on("my_chat_member", async ctx => {
+  if (!chatIsGroup(ctx)) return;
+  const update = ctx.update.my_chat_member;
+  const status = update.new_chat_member.status;
   if (["member", "administrator"].includes(status)) {
-    await saveGroup(c);
-
+    await saveGroup(ctx);
     if (status === "administrator") {
-      await c.reply(
-        "Assalomu alaykum! Men TENERO HELP BOT nazoratchisiman. Menga kerakli admin huquqlarini bering — ishni boshlayman."
+      await ctx.reply(
+        "Assalomu alaykum! Men TENERO HELP BOT nazoratchisiman. " +
+        "Kerakli admin huquqlarini bering — ishni boshlayman. /help"
       );
     }
   } else if (["left", "kicked"].includes(status)) {
-    await pool.query(
-      "UPDATE groups_seen SET active=FALSE WHERE chat_id=$1",
-      [String(c.chat.id)]
-    );
+    await pool.query("UPDATE groups_seen SET active=FALSE WHERE chat_id=$1", [String(ctx.chat.id)]);
   }
 });
 
-bot.on("chat_member", async c => {
-  const u = c.update.chat_member;
-
-  if (
-    ["left", "kicked"].includes(u.old_chat_member.status) &&
-    ["member", "administrator", "restricted"].includes(
-      u.new_chat_member.status
-    )
-  ) {
+bot.on("chat_member", async ctx => {
+  const update = ctx.update.chat_member;
+  if (!update) return;
+  const oldStatus = update.old_chat_member.status;
+  const newStatus = update.new_chat_member.status;
+  if (["left", "kicked"].includes(oldStatus) &&
+      ["member", "administrator", "restricted"].includes(newStatus)) {
     await pool.query(
-      `INSERT INTO joins(chat_id,user_id)
-       VALUES($1,$2)
-       ON CONFLICT(chat_id,user_id)
-       DO UPDATE SET joined_at=NOW()`,
-      [
-        String(c.chat.id),
-        String(u.new_chat_member.user.id)
-      ]
+      `INSERT INTO joins(chat_id,user_id,joined_at) VALUES($1,$2,NOW())
+       ON CONFLICT(chat_id,user_id) DO UPDATE SET joined_at=NOW()`,
+      [String(ctx.chat.id), String(update.new_chat_member.user.id)]
     );
   }
+  await cacheMember(ctx.chat.id, update.new_chat_member.user);
 });
 
-async function mod(c, cmd) {
-  if (c.chat.type === "private") return;
-  if (!await gate(c)) return;
+async function muteUser(ctx, userId, durationSeconds = null) {
+  const permissions = {
+    can_send_messages: false,
+    can_send_audios: false,
+    can_send_documents: false,
+    can_send_photos: false,
+    can_send_videos: false,
+    can_send_video_notes: false,
+    can_send_voice_notes: false,
+    can_send_polls: false,
+    can_send_other_messages: false,
+    can_add_web_page_previews: false
+  };
+  const options = { permissions };
+  if (durationSeconds) options.until_date = Math.floor(Date.now() / 1000) + durationSeconds;
+  await ctx.telegram.restrictChatMember(ctx.chat.id, userId, options);
+}
 
-  const t = await getTarget(c);
+async function unmuteUser(ctx, chatId, userId) {
+  await ctx.telegram.restrictChatMember(chatId, userId, {
+    permissions: {
+      can_send_messages: true,
+      can_send_audios: true,
+      can_send_documents: true,
+      can_send_photos: true,
+      can_send_videos: true,
+      can_send_video_notes: true,
+      can_send_voice_notes: true,
+      can_send_polls: true,
+      can_send_other_messages: true,
+      can_add_web_page_previews: true
+    }
+  });
+}
 
-  if (!t?.id) {
-    return c.reply(
-      "⚠️ A'zoning xabariga reply qiling yoki guruhda oldin yozgan username'ini kiriting."
-    );
+async function moderation(ctx, command) {
+  if (!chatIsGroup(ctx)) return;
+  if (!(await requireAdmin(ctx))) return;
+
+  const target = await resolveTarget(ctx);
+  if (!target?.id) {
+    return ctx.reply("⚠️ Nishon a'zoning xabariga reply qiling yoki avval guruhda yozgan @username/ID sini kiriting.");
   }
 
-  const id = Number(t.id);
-  const mention = link(id, t.first_name || "A'zo");
+  const userId = Number(target.id);
+  const display = mention(userId, target.first_name || target.username || "A'zo");
+  const args = String(ctx.message.text || "").trim().split(/\s+/).slice(1);
 
-  const args = (c.message.text || "")
-    .trim()
-    .split(/\s+/);
-
-  if (id === Number(OWNER)) {
-    return c.reply("Ownerga bu amalni bajarmayman.");
-  }
+  if (String(userId) === OWNER) return ctx.reply("Ownerga bu amalni bajarmayman.");
 
   try {
-    if (cmd === "ban") {
-      await c.telegram.banChatMember(c.chat.id, id);
-
-      return c.reply(
-        `${mention} guruhdan bloklandi. ⛔`,
-        { parse_mode: "HTML" }
-      );
+    if (command === "ban") {
+      await ctx.telegram.banChatMember(ctx.chat.id, userId);
+      return ctx.reply(`⛔ ${display} guruhdan bloklandi.`, { parse_mode: "HTML" });
     }
 
-    if (cmd === "kick") {
-      await c.telegram.banChatMember(c.chat.id, id);
-      await c.telegram.unbanChatMember(c.chat.id, id);
-
-      return c.reply(
-        `🚪 ${mention} guruhdan haydaldi.`,
-        { parse_mode: "HTML" }
-      );
+    if (command === "kick") {
+      await ctx.telegram.banChatMember(ctx.chat.id, userId);
+      await ctx.telegram.unbanChatMember(ctx.chat.id, userId, { only_if_banned: true });
+      return ctx.reply(`🚪 ${display} guruhdan haydaldi.`, { parse_mode: "HTML" });
     }
 
-    if (cmd === "unban") {
-      await c.telegram.unbanChatMember(
-        c.chat.id,
-        id,
-        { only_if_banned: true }
-      );
-
-      return c.reply(
-        `${mention} ban'dan chiqarildi. ✅`,
-        { parse_mode: "HTML" }
-      );
+    if (command === "unban") {
+      await ctx.telegram.unbanChatMember(ctx.chat.id, userId, { only_if_banned: true });
+      return ctx.reply(`✅ ${display} ban'dan chiqarildi.`, { parse_mode: "HTML" });
     }
 
-    if (cmd === "mute" || cmd === "unmute") {
-      const allowed = cmd === "unmute";
-
-      const permissions = {
-        can_send_messages: allowed,
-        can_send_audios: allowed,
-        can_send_documents: allowed,
-        can_send_photos: allowed,
-        can_send_videos: allowed,
-        can_send_video_notes: allowed,
-        can_send_voice_notes: allowed,
-        can_send_polls: allowed,
-        can_send_other_messages: allowed,
-        can_add_web_page_previews: allowed
-      };
-
-      let until;
-
-      if (cmd === "mute" && args[1]) {
-        const m = args[1].match(/^(\d+)(m|h|d)$/i);
-
-        if (!m) {
-          return c.reply("Vaqt: .mute 1m yoki .mute 1h");
-        }
-
-        const multiplier = {
-          m: 60000,
-          h: 3600000,
-          d: 86400000
-        };
-
-        until = Math.floor(
-          (Date.now() +
-            Number(m[1]) *
-            multiplier[m[2].toLowerCase()]) / 1000
-        );
+    if (command === "mute") {
+      let seconds = null;
+      if (args[0]) {
+        const match = args[0].match(/^(\d+)(m|h|d)$/i);
+        if (!match || Number(match[1]) < 1) return ctx.reply("Vaqt formati: .mute 1m, .mute 1h yoki .mute 1d");
+        seconds = Number(match[1]) * ({ m: 60, h: 3600, d: 86400 }[match[2].toLowerCase()]);
+        if (seconds > 366 * 86400) return ctx.reply("Mute muddati juda uzun.");
       }
-
-      const options = { permissions };
-
-      if (until) options.until_date = until;
-
-      await c.telegram.restrictChatMember(
-        c.chat.id,
-        id,
-        options
-      );
-
-      if (cmd === "unmute") {
-        return c.reply(
-          `${mention} yana yozishi mumkin. 🔊`,
-          { parse_mode: "HTML" }
-        );
-      }
-
-      return c.reply(
-        `${mention} [<code>${id}</code>] yoza olmaslik rejimiga tushdi 🔇`,
+      await muteUser(ctx, userId, seconds);
+      return ctx.reply(
+        `🔇 ${display} [<code>${userId}</code>] yoza olmaslik rejimiga tushdi.`,
         {
           parse_mode: "HTML",
-          reply_markup: {
-            inline_keyboard: [[
-              {
-                text: "↩️ Bekor qilish",
-                callback_data: `unmute:${c.chat.id}:${id}`
-              }
-            ]]
-          }
+          reply_markup: { inline_keyboard: [[{ text: "↩️ Bekor qilish", callback_data: `unmute:${ctx.chat.id}:${userId}` }]] }
         }
       );
     }
 
-    if (cmd === "warn") {
+    if (command === "unmute") {
+      await unmuteUser(ctx, ctx.chat.id, userId);
+      return ctx.reply(`✅ Mute bekor qilindi: ${display}`, { parse_mode: "HTML" });
+    }
+
+    if (command === "warn") {
       await pool.query(
-        `INSERT INTO warnings(chat_id,user_id,reason)
-         VALUES($1,$2,$3)`,
-        [
-          String(c.chat.id),
-          String(id),
-          args.slice(1).join(" ") || ""
-        ]
+        "INSERT INTO warnings(chat_id,user_id,reason) VALUES($1,$2,$3)",
+        [String(ctx.chat.id), String(userId), args.join(" ")]
       );
-
-      const n = await warnCount(c.chat.id, id);
-
-      if (n >= 3) {
-        await c.telegram.restrictChatMember(
-          c.chat.id,
-          id,
-          {
-            permissions: {
-              can_send_messages: false,
-              can_send_audios: false,
-              can_send_documents: false,
-              can_send_photos: false,
-              can_send_videos: false,
-              can_send_video_notes: false,
-              can_send_voice_notes: false,
-              can_send_polls: false,
-              can_send_other_messages: false,
-              can_add_web_page_previews: false
-            },
-            until_date: Math.floor(Date.now() / 1000) + 36000
-          }
-        );
-
-        return c.reply(
-          `${mention} [<code>${id}</code>] ogohlantirildi (${n}/3).
-🔇 10 soatga mute qilindi.`,
+      const count = await countWarnings(ctx.chat.id, userId);
+      if (count >= 3) {
+        await muteUser(ctx, userId, 10 * 60 * 60);
+        return ctx.reply(
+          `⚠️ ${display} [<code>${userId}</code>] ogohlantirildi (${count}/3).\n🔇 10 soatga mute qilindi.`,
           { parse_mode: "HTML" }
         );
       }
-
-      return c.reply(
-        `${mention} [<code>${id}</code>] ogohlantirildi (${n}/3).`,
+      return ctx.reply(
+        `⚠️ ${display} [<code>${userId}</code>] ogohlantirildi (${count}/3).`,
         {
           parse_mode: "HTML",
-          reply_markup: {
-            inline_keyboard: [[
-              {
-                text: "➕ Yana 1 ta ogohlantirish",
-                callback_data: `warnplus:${c.chat.id}:${id}`
-              }
-            ]]
-          }
+          reply_markup: { inline_keyboard: [[{ text: "➕ +1 ogohlantirish", callback_data: `warnplus:${ctx.chat.id}:${userId}` }]] }
         }
       );
     }
 
-    if (cmd === "unwarn") {
-      const r = await pool.query(
-        `DELETE FROM warnings
-         WHERE id=(
-           SELECT id FROM warnings
-           WHERE chat_id=$1 AND user_id=$2
+    if (command === "unwarn") {
+      const result = await pool.query(
+        `DELETE FROM warnings WHERE id=(
+           SELECT id FROM warnings WHERE chat_id=$1 AND user_id=$2
            ORDER BY id DESC LIMIT 1
          )`,
-        [String(c.chat.id), String(id)]
+        [String(ctx.chat.id), String(userId)]
       );
-
-      return c.reply(
-        r.rowCount
-          ? "Oxirgi ogohlantirish bekor qilindi."
-          : "Ogohlantirish topilmadi."
-      );
+      return ctx.reply(result.rowCount ? `✅ ${display} uchun oxirgi warn olib tashlandi.` : "Ogohlantirish topilmadi.", { parse_mode: "HTML" });
     }
 
-    if (cmd === "admin" || cmd === "unadmin") {
-      const me = await c.telegram.getChatMember(
-        c.chat.id,
-        c.botInfo.id
-      );
-
-      if (
-        me.status !== "creator" &&
-        !me.can_promote_members
-      ) {
-        return c.reply(
-          "Botga Promote members huquqini bering."
-        );
+    if (command === "admin" || command === "unadmin") {
+      const botMember = await ctx.telegram.getChatMember(ctx.chat.id, ctx.botInfo.id);
+      if (botMember.status !== "creator" && !botMember.can_promote_members) {
+        return ctx.reply("⚠️ Botga administrator huquqidan tashqari «Boshqa adminlarni qo'shish» huquqini ham bering.");
       }
-
-      const yes = cmd === "admin";
-
-      await c.telegram.promoteChatMember(
-        c.chat.id,
-        id,
-        {
-          can_manage_chat: yes,
-          can_delete_messages: yes,
-          can_restrict_members: yes,
-          can_invite_users: yes,
-          can_pin_messages: yes,
-          can_change_info: false,
-          can_promote_members: false,
-          can_manage_video_chats: false,
-          can_manage_topics: false
-        }
-      );
-
-      if (yes) {
-        const title = args
-          .slice(1)
-          .join(" ")
-          .replace(/^@/, "")
-          .slice(0, 16);
-
+      const promote = command === "admin";
+      await ctx.telegram.promoteChatMember(ctx.chat.id, userId, {
+        can_manage_chat: promote,
+        can_delete_messages: promote,
+        can_manage_video_chats: promote,
+        can_restrict_members: promote,
+        can_promote_members: false,
+        can_change_info: false,
+        can_invite_users: promote,
+        can_pin_messages: promote,
+        can_manage_topics: promote
+      });
+      if (promote) {
+        const title = args.join(" ").slice(0, 16);
         if (title) {
-          await c.telegram
-            .setChatAdministratorCustomTitle(
-              c.chat.id,
-              id,
-              title
-            )
-            .catch(e => console.warn(e.message));
+          try { await ctx.telegram.setChatAdministratorCustomTitle(ctx.chat.id, userId, title); }
+          catch (error) { console.warn("Custom title:", error.message); }
         }
-
-        return c.reply(
-          `${mention} 👮🏻‍♂️ Admin qilindi ✅`,
-          {
-            parse_mode: "HTML",
-            reply_markup: {
-              inline_keyboard: [[
-                {
-                  text: "↩️ Bekor qilish",
-                  callback_data: `unadmin:${c.chat.id}:${id}`
-                }
-              ]]
-            }
-          }
-        );
+        return ctx.reply(`👮🏻‍♂️ ${display} admin qilindi ✅`, {
+          parse_mode: "HTML",
+          reply_markup: { inline_keyboard: [[{ text: "↩️ Bekor qilish", callback_data: `unadmin:${ctx.chat.id}:${userId}` }]] }
+        });
       }
-
-      return c.reply(
-        `${mention} adminlikdan olindi.`,
-        { parse_mode: "HTML" }
-      );
+      return ctx.reply(`✅ ${display} adminlikdan olindi.`, { parse_mode: "HTML" });
     }
-
-  } catch (e) {
-    console.error(cmd, e);
-
-    return c.reply(
-      "❌ Amal bajarilmadi. Bot huquqlarini va a'zoning adminlik darajasini tekshiring."
-    );
+  } catch (error) {
+    console.error("Moderation error:", command, error);
+    return ctx.reply("❌ Amal bajarilmadi. Bot huquqlari va nishon a'zoning adminlik darajasini tekshiring.");
   }
 }
 
-const aliases = {
-  ".ban": "ban",
-  "/ban": "ban",
-  ".unban": "unban",
-  "/unban": "unban",
-  ".warn": "warn",
-  "/warn": "warn",
-  ".unwarn": "unwarn",
-  "/unwarn": "unwarn",
-  ".mute": "mute",
-  "/mute": "mute",
-  ".unmute": "unmute",
-  "/unmute": "unmute",
-  ".admin": "admin",
-  ".unadmin": "unadmin",
-  ".kick": "kick"
+const commandAliases = {
+  ".ban": "ban", "/ban": "ban",
+  ".unban": "unban", "/unban": "unban",
+  ".kick": "kick", "/kick": "kick",
+  ".warn": "warn", "/warn": "warn",
+  ".unwarn": "unwarn", "/unwarn": "unwarn",
+  ".mute": "mute", "/mute": "mute",
+  ".unmute": "unmute", "/unmute": "unmute",
+  ".admin": "admin", "/admin": "admin",
+  ".unadmin": "unadmin", "/unadmin": "unadmin"
 };
 
-bot.on("message", async c => {
+bot.action(/^unmute:(-?\d+):(\d+)$/, async ctx => {
+  const chatId = Number(ctx.match[1]);
+  const userId = Number(ctx.match[2]);
   try {
-    await saveUser(c);
+    const caller = await ctx.telegram.getChatMember(chatId, ctx.from.id);
+    if (!["creator", "administrator"].includes(caller.status)) {
+      return ctx.answerCbQuery("Faqat adminlar.", { show_alert: true });
+    }
+    await unmuteUser(ctx, chatId, userId);
+    await ctx.editMessageText("✅ Mute bekor qilindi.");
+    await ctx.answerCbQuery("Mute bekor qilindi");
+  } catch (error) {
+    console.error(error);
+    await ctx.answerCbQuery("Xatolik: bot huquqlarini tekshiring.", { show_alert: true });
+  }
+});
 
-    if (c.chat.type === "private") {
-      if (isOwner(c) && pending.has(OWNER)) {
-        pending.delete(OWNER);
+bot.action(/^unadmin:(-?\d+):(\d+)$/, async ctx => {
+  const chatId = Number(ctx.match[1]);
+  const userId = Number(ctx.match[2]);
+  try {
+    const caller = await ctx.telegram.getChatMember(chatId, ctx.from.id);
+    if (!["creator", "administrator"].includes(caller.status)) {
+      return ctx.answerCbQuery("Faqat adminlar.", { show_alert: true });
+    }
+    const botMember = await ctx.telegram.getChatMember(chatId, ctx.botInfo.id);
+    if (botMember.status !== "creator" && !botMember.can_promote_members) {
+      return ctx.answerCbQuery("Botda admin boshqarish huquqi yo'q.", { show_alert: true });
+    }
+    await ctx.telegram.promoteChatMember(chatId, userId, {
+      can_manage_chat: false, can_delete_messages: false,
+      can_manage_video_chats: false, can_restrict_members: false,
+      can_promote_members: false, can_change_info: false,
+      can_invite_users: false, can_pin_messages: false,
+      can_manage_topics: false
+    });
+    await ctx.editMessageText("✅ Adminlik bekor qilindi.");
+    await ctx.answerCbQuery("Adminlik olindi");
+  } catch (error) {
+    console.error(error);
+    await ctx.answerCbQuery("Amal bajarilmadi.", { show_alert: true });
+  }
+});
 
-        const g = await pool.query(
-          "SELECT chat_id FROM groups_seen WHERE active=TRUE"
-        );
+bot.action(/^warnplus:(-?\d+):(\d+)$/, async ctx => {
+  const chatId = Number(ctx.match[1]);
+  const userId = Number(ctx.match[2]);
+  try {
+    const caller = await ctx.telegram.getChatMember(chatId, ctx.from.id);
+    if (!["creator", "administrator"].includes(caller.status)) {
+      return ctx.answerCbQuery("Faqat adminlar.", { show_alert: true });
+    }
+    await pool.query(
+      "INSERT INTO warnings(chat_id,user_id,reason) VALUES($1,$2,$3)",
+      [String(chatId), String(userId), "Qo'shimcha ogohlantirish"]
+    );
+    const count = await countWarnings(chatId, userId);
+    if (count >= 3) {
+      await muteUser({ telegram: ctx.telegram, chat: { id: chatId } }, userId, 10 * 3600);
+      await ctx.editMessageText(`⚠️ Ogohlantirish (${count}/3). 🔇 10 soatga mute qilindi.`);
+    } else {
+      await ctx.editMessageText(`⚠️ Qo'shimcha ogohlantirish berildi (${count}/3).`);
+    }
+    await ctx.answerCbQuery("Warn qo'shildi");
+  } catch (error) {
+    console.error(error);
+    await ctx.answerCbQuery("Xatolik yuz berdi.", { show_alert: true });
+  }
+});
 
-        const u = await pool.query(
-          "SELECT user_id FROM users_seen"
-        );
+bot.on("message", async ctx => {
+  try {
+    await saveUser(ctx);
 
-        let ok = 0;
-
-        for (const x of [...g.rows, ...u.rows]) {
+    if (ctx.chat.type === "private") {
+      if (isOwner(ctx) && pendingBroadcast.has(OWNER)) {
+        pendingBroadcast.delete(OWNER);
+        const groups = await pool.query("SELECT chat_id FROM groups_seen WHERE active=TRUE");
+        const users = await pool.query("SELECT user_id FROM users_seen");
+        let sent = 0;
+        let failed = 0;
+        for (const row of [...groups.rows, ...users.rows]) {
+          const destination = row.chat_id || row.user_id;
           try {
-            await c.telegram.copyMessage(
-              x.chat_id || x.user_id,
-              c.chat.id,
-              c.message.message_id
-            );
-            ok++;
-          } catch {}
+            await ctx.telegram.copyMessage(destination, ctx.chat.id, ctx.message.message_id);
+            sent++;
+          } catch { failed++; }
         }
-
-        return c.reply(`Tarqatildi: ${ok} ta chat`);
+        return ctx.reply(`📣 Tarqatish yakunlandi.\n✅ Yuborildi: ${sent}\n❌ Yuborilmadi: ${failed}`);
       }
-
       return;
     }
 
-    await saveGroup(c);
+    if (!chatIsGroup(ctx)) return;
+    await saveGroup(ctx);
 
-    const msg = c.message;
-    const text = msg.text || "";
+    const msg = ctx.message;
+    if (msg.from) await cacheMember(ctx.chat.id, msg.from);
+    if (msg.reply_to_message?.from) await cacheMember(ctx.chat.id, msg.reply_to_message.from);
 
-    const first = (
-      text.trim().split(/\s+/)[0] || ""
-    ).toLowerCase();
+    const text = msg.text || msg.caption || "";
+    const first = (text.trim().split(/\s+/)[0] || "").toLowerCase();
 
-    for (const user of [
-      msg.from,
-      msg.reply_to_message?.from
-    ]) {
-      if (user?.id) {
-        await pool.query(
-          `INSERT INTO user_cache
-           (chat_id,user_id,username,first_name)
-           VALUES($1,$2,$3,$4)
-           ON CONFLICT(chat_id,user_id)
-           DO UPDATE SET
-           username=EXCLUDED.username,
-           first_name=EXCLUDED.first_name`,
-          [
-            String(c.chat.id),
-            String(user.id),
-            user.username || null,
-            user.first_name || ""
-          ]
-        );
-      }
-    }
-
-    if (
-      first === ".help" ||
-      first === "/help" ||
-      first === ".commands"
-    ) {
-      return c.reply(help, { parse_mode: "HTML" });
+    if ([".help", "/help", ".commands", "/commands"].includes(first)) {
+      return ctx.reply(helpText, { parse_mode: "HTML" });
     }
 
     if (first === ".admins" || first === "/admins") {
-      return c.reply(
-        "📢 Guruh administratorlari ogohlantirildi."
-      );
+      return ctx.reply("📢 Guruh adminlari xabardor qilindi.");
     }
 
     if (first === ".pin" || first === "/pin") {
-      if (!await gate(c)) return;
-
-      if (!msg.reply_to_message) {
-        return c.reply("Xabarga reply qiling.");
-      }
-
-      await c.telegram.pinChatMessage(
-        c.chat.id,
-        msg.reply_to_message.message_id
-      );
-
-      return c.reply("📌 Xabar qadaldi.");
+      if (!(await requireAdmin(ctx))) return;
+      if (!msg.reply_to_message) return ctx.reply("📌 Qadash uchun xabarga reply qiling.");
+      await ctx.telegram.pinChatMessage(ctx.chat.id, msg.reply_to_message.message_id);
+      return ctx.reply("📌 Xabar qadaldi.");
     }
 
     if (first === ".unpin" || first === "/unpin") {
-      if (!await gate(c)) return;
-
-      await c.telegram.unpinChatMessage(c.chat.id);
-
-      return c.reply("📌 Qadalgan xabar olib tashlandi.");
+      if (!(await requireAdmin(ctx))) return;
+      await ctx.telegram.unpinChatMessage(ctx.chat.id);
+      return ctx.reply("📌 Qadalgan xabar olib tashlandi.");
     }
 
     if (first === ".del") {
-      if (!await gate(c)) return;
-
-      if (!msg.reply_to_message) {
-        return c.reply(
-          "O'chirmoqchi bo'lgan xabarga reply qiling: .del"
-        );
-      }
-
-      const reason = text
-        .trim()
-        .split(/\s+/)
-        .slice(1)
-        .join(" ");
-
-      const victim =
-        msg.reply_to_message.from?.first_name ||
-        "foydalanuvchi";
-
-      await c.telegram.deleteMessage(
-        c.chat.id,
-        msg.reply_to_message.message_id
-      );
-
-      await c.telegram.deleteMessage(
-        c.chat.id,
-        msg.message_id
-      ).catch(() => {});
-
+      if (!(await requireAdmin(ctx))) return;
+      if (!msg.reply_to_message) return ctx.reply("O'chirmoqchi bo'lgan xabarga reply qiling: .del");
+      const reason = text.trim().split(/\s+/).slice(1).join(" ");
+      const victim = msg.reply_to_message.from?.first_name || "foydalanuvchi";
+      await ctx.telegram.deleteMessage(ctx.chat.id, msg.reply_to_message.message_id);
+      await ctx.telegram.deleteMessage(ctx.chat.id, msg.message_id).catch(() => {});
       if (reason) {
-        await c.reply(
-          `Hurmatli ${esc(victim)}, sizning xabaringiz o‘chirib tashlandi. Sababi: ${esc(reason)}.`,
-          { parse_mode: "HTML" }
-        );
+        await ctx.reply(`Hurmatli ${esc(victim)}, sizning xabaringiz o‘chirib tashlandi. Sababi: ${esc(reason)}.`, { parse_mode: "HTML" });
       }
-
       return;
     }
 
-    if (
-      first === "@admins" ||
-      text.toLowerCase().startsWith("@admins ")
-    ) {
-      const details =
-        text.replace(/^@admins\s*/i, "").trim() ||
-        "Yordam kerak";
-
-      const payload =
-        `🆘 Guruh: ${esc(c.chat.title)}
-Kimdan: ${link(c.from.id, c.from.first_name)}
-${esc(details)}`;
-
+    if (first === "@admins" || text.toLowerCase().startsWith("@admins ")) {
+      const detail = text.replace(/^@admins\s*/i, "").trim() || "Yordam kerak";
+      const payload = `🆘 <b>Yordam so'rovi</b>\nGuruh: ${esc(ctx.chat.title)}\nKimdan: ${mention(ctx.from.id, ctx.from.first_name)}\n\n${esc(detail)}`;
+      const admins = await ctx.getChatAdministrators().catch(() => []);
       let sent = 0;
-
-      const admins = await c
-        .getChatAdministrators()
-        .catch(() => []);
-
-      for (const a of admins) {
-        if (a.user.is_bot) continue;
-
+      for (const item of admins) {
+        if (item.user.is_bot) continue;
         try {
-          await c.telegram.sendMessage(
-            a.user.id,
-            payload,
-            { parse_mode: "HTML" }
-          );
-
+          await ctx.telegram.sendMessage(item.user.id, payload, { parse_mode: "HTML" });
           sent++;
         } catch {}
       }
-
       try {
-        await c.telegram.sendMessage(
-          OWNER,
-          payload,
-          { parse_mode: "HTML" }
-        );
-
+        await ctx.telegram.sendMessage(OWNER, payload, { parse_mode: "HTML" });
         sent++;
       } catch {}
-
-      return c.reply(
-        sent
-          ? "🆘 Yordam so'rovi yuborildi."
-          : "🆘 Adminlar botga avval /start bosishi kerak."
-      );
+      return ctx.reply(sent ? "🆘 Yordam so'rovi adminlarga yuborildi." : "🆘 Adminlar va owner botga shaxsiy chatda /start bosishi kerak.");
     }
 
     if (first === ".info" || first === "/info") {
-      const t = await getTarget(c);
-
-      if (!t?.id) {
-        return c.reply(
-          "A'zoga reply qiling yoki ID yozing."
-        );
-      }
-
-      const m = await c.telegram
-        .getChatMember(c.chat.id, t.id)
-        .catch(() => null);
-
-      const n = await warnCount(c.chat.id, t.id);
-
-      const j = await pool.query(
-        `SELECT joined_at FROM joins
-         WHERE chat_id=$1 AND user_id=$2`,
-        [String(c.chat.id), String(t.id)]
-      );
-
-      const u = m?.user || t;
-
-      return c.reply(
-        `🆔 ID: <code>${t.id}</code> #id${t.id}
-👱 Ism: ${esc(u.first_name || "Noma'lum")}
-🌐 Username: ${u.username ? "@" + esc(u.username) : "yo'q"}
-👀 Holat: ${m?.status || "Noma'lum"}
-❕ Ogohlantirish: ${n}/3
-⤵️ Qo'shilish: ${
-          j.rows[0]?.joined_at
-            ? new Date(j.rows[0].joined_at)
-                .toLocaleString("uz-UZ", {
-                  timeZone: "Asia/Tashkent",
-                  hour12: false
-                })
-            : "Bot kuzatuvi mavjud emas"
-        }`,
+      const target = await resolveTarget(ctx);
+      if (!target?.id) return ctx.reply("A'zoning xabariga reply qiling yoki ID yozing.");
+      const member = await ctx.telegram.getChatMember(ctx.chat.id, target.id).catch(() => null);
+      const warnings = await countWarnings(ctx.chat.id, target.id);
+      const joined = await pool.query("SELECT joined_at FROM joins WHERE chat_id=$1 AND user_id=$2", [String(ctx.chat.id), String(target.id)]);
+      const user = member?.user || target;
+      const joinedAt = joined.rows[0]?.joined_at
+        ? new Date(joined.rows[0].joined_at).toLocaleString("uz-UZ", { timeZone: "Asia/Tashkent", hour12: false })
+        : "Bot kuzatuvi mavjud emas";
+      return ctx.reply(
+        `🆔 ID: <code>${target.id}</code> #id${target.id}\n` +
+        `👱 Ism: ${esc(user.first_name || "Noma'lum")}\n` +
+        `🌐 Username: ${user.username ? "@" + esc(user.username) : "yo'q"}\n` +
+        `👀 Holat: ${esc(member?.status || "Noma'lum")}\n` +
+        `❕ Ogohlantirish: ${warnings}/3\n` +
+        `⤵️ Qo'shilish: ${esc(joinedAt)}`,
         {
           parse_mode: "HTML",
-          reply_markup: {
-            inline_keyboard: [
-              [{
-                text: "⚠️ Warn",
-                callback_data: `info:warn:${t.id}`
-              }],
-              [{
-                text: "🔇 Mute",
-                callback_data: `info:mute:${t.id}`
-              }],
-              [{
-                text: "🚪 Kick",
-                callback_data: `info:kick:${t.id}`
-              }]
-            ]
-          }
+          reply_markup: { inline_keyboard: [
+            [{ text: "⚠️ 1 ta ogohlantirish", callback_data: `infowarn:${ctx.chat.id}:${target.id}` }],
+            [{ text: "🔇 Mute", callback_data: `infomute:${ctx.chat.id}:${target.id}` }],
+            [{ text: "🚪 Guruhdan haydash", callback_data: `infokick:${ctx.chat.id}:${target.id}` }]
+          ]}
         }
       );
     }
 
-    if (aliases[first]) {
-      return mod(c, aliases[first]);
-    }
+    if (commandAliases[first]) return moderation(ctx, commandAliases[first]);
 
-    // MATEMATIK KALKULYATOR
-
-    if (
-      msg.text &&
-      msg.text.length < 100 &&
-      /^[0-9+\-*/().,%^!×÷\s]+$/.test(msg.text.trim()) &&
-      /[+\-*/×÷^%]/.test(msg.text)
-    ) {
+    // Calculator: arithmetic only, no assignment or access to variables/functions.
+    if (msg.text && msg.text.length <= 100 &&
+        /^[0-9+\-*/().,%^!×÷\s]+$/.test(msg.text.trim()) &&
+        /[+\-*/×÷^%]/.test(msg.text)) {
       try {
-        const v = evaluate(
-          msg.text
-            .replace(/×/g, "*")
-            .replace(/÷/g, "/")
-        );
+        const result = evaluate(msg.text.replace(/×/g, "*").replace(/÷/g, "/"));
+        if (typeof result === "number" && Number.isFinite(result) && Math.abs(result) < 1e15) {
+          return ctx.reply(`🧮 Javob: <code>${Number(result.toPrecision(12))}</code>`, {
+            parse_mode: "HTML",
+            reply_to_message_id: msg.message_id
+          });
+        }
+      } catch {}
+    }
+  } catch (error) {
+    console.error("Message handler error:", error);
+  }
+});
 
-        if (
-          typeof v === "number" &&
-          Number.isFinite(v) &&
-          Math.abs(v) < 1e15
-        ) {
-          return c.reply(
-            `🧮 <b>Javob:</b> <code>${Number(v.toPrecision(12))}</code>`,
-            {
-              parse_mode: "HTML",
-              reply_to_message_id: msg.message_
+async function infoAction(ctx, type) {
+  const chatId = Number(ctx.match[1]);
+  const userId = Number(ctx.match[2]);
+  try {
+    const caller = await ctx.telegram.getChatMember(chatId, ctx.from.id);
+    if (!["creator", "administrator"].includes(caller.status)) {
+      return ctx.answerCbQuery("Faqat adminlar.", { show_alert: true });
+    }
+    if (type === "warn") {
+      await pool.query("INSERT INTO warnings(chat_id,user_id,reason) VALUES($1,$2,$3)", [String(chatId), String(userId), "Info tugmasi orqali"]);
+      const count = await countWarnings(chatId, userId);
+      if (count >= 3) await muteUser({ telegram: ctx.telegram, chat: { id: chatId } }, userId, 36000);
+      await ctx.answerCbQuery(`Warn berildi (${count}/3)`);
+    } else if (type === "mute") {
+      await muteUser({ telegram: ctx.telegram, chat: { id: chatId } }, userId);
+      await ctx.answerCbQuery("Mute qilindi");
+    } else {
+      await ctx.telegram.banChatMember(chatId, userId);
+      await ctx.telegram.unbanChatMember(chatId, userId, { only_if_banned: true });
+      await ctx.answerCbQuery("Guruhdan chiqarildi");
+    }
+  } catch (error) {
+    console.error("Info action:", error);
+    await ctx.answerCbQuery("Amal bajarilmadi.", { show_alert: true });
+  }
+}
+
+bot.action(/^infowarn:(-?\d+):(\d+)$/, ctx => infoAction(ctx, "warn"));
+bot.action(/^infomute:(-?\d+):(\d+)$/, ctx => infoAction(ctx, "mute"));
+bot.action(/^infokick:(-?\d+):(\d+)$/, ctx => infoAction(ctx, "kick"));
+
+bot.command("admin", async ctx => {
+  if (!isOwner(ctx)) return ctx.reply("⛔ Bu panel faqat bot egasi uchun.");
+  const [users, groups, warns] = await Promise.all([
+    pool.query("SELECT COUNT(*)::int AS n FROM users_seen"),
+    pool.query("SELECT COUNT(*)::int AS n FROM groups_seen WHERE active=TRUE"),
+    pool.query("SELECT COUNT(*)::int AS n FROM warnings")
+  ]);
+  return ctx.reply(
+    `👑 <b>TENERO ADMIN PANEL</b>\n\n` +
+    `👤 Foydalanuvchilar: ${users.rows[0].n}\n` +
+    `👥 Faol guruhlar: ${groups.rows[0].n}\n` +
+    `⚠️ Jami warnlar: ${warns.rows[0].n}`,
+    {
+      parse_mode: "HTML",
+      ...Markup.inlineKeyboard([
+        [Markup.button.callback("📣 Reklama yuborish", "broadcast_start")],
+        [Markup.button.callback("📊 Statistika", "admin_stats")]
+      ])
+    }
+  );
+});
+
+bot.action("admin_stats", async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery("Owner uchun.");
+  const [users, groups, warns] = await Promise.all([
+    pool.query("SELECT COUNT(*)::int n FROM users_seen"),
+    pool.query("SELECT COUNT(*)::int n FROM groups_seen WHERE active=TRUE"),
+    pool.query("SELECT COUNT(*)::int n FROM warnings")
+  ]);
+  await ctx.answerCbQuery();
+  return ctx.reply(`📊 Statistika\n👤 Odamlar: ${users.rows[0].n}\n👥 Faol guruhlar: ${groups.rows[0].n}\n⚠️ Warnlar: ${warns.rows[0].n}`);
+});
+
+bot.action("broadcast_start", async ctx => {
+  if (!isOwner(ctx)) return ctx.answerCbQuery("Owner uchun.");
+  pendingBroadcast.add(OWNER);
+  await ctx.answerCbQuery();
+  return ctx.reply("📣 Tarqatmoqchi bo'lgan xabar, rasm, video, voice yoki stikerni yuboring. Bekor qilish uchun /cancel.");
+});
+
+bot.command("cancel", async ctx => {
+  if (!isOwner(ctx)) return;
+  pendingBroadcast.delete(OWNER);
+  return ctx.reply("❎ Bekor qilindi.");
+});
+
+bot.catch((error, ctx) => {
+  console.error("Telegraf error:", error, "update:", ctx?.update?.update_id);
+});
+
+const PORT = Number(process.env.PORT || 3000);
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("TENERO HELP BOT ONLINE ✅");
+});
+server.listen(PORT, "0.0.0.0", () => console.log("HTTP server listening on", PORT));
+
+(async () => {
+  try {
+    await dbInit();
+    await bot.launch();
+    console.log("TENERO HELP BOT started successfully");
+  } catch (error) {
+    console.error("STARTUP ERROR:", error);
+    process.exit(1);
+  }
+})();
+
+process.once("SIGINT", () => {
+  bot.stop("SIGINT");
+  server.close();
+  pool.end();
+});
+process.once("SIGTERM", () => {
+  bot.stop("SIGTERM");
+  server.close();
+  pool.end();
+});
