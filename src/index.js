@@ -1,4 +1,5 @@
 require("dotenv").config();
+const http = require("node:http");
 const { Telegraf, Markup } = require("telegraf");
 const { evaluate } = require("mathjs");
 const cron = require("node-cron");
@@ -237,6 +238,23 @@ bot.on("message", async ctx => {
 bot.catch((err,ctx)=>{ console.error("Bot error",err); });
 (async()=>{
   await initDb();
+
+  // Render Web Service health endpoint. Keeps the HTTP port open
+  // while the Telegram bot uses long polling.
+  const port = Number(process.env.PORT || 10000);
+  const healthServer = http.createServer((req, res) => {
+    if (req.url === "/" || req.url === "/health") {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Zohir Helper is running");
+    } else {
+      res.writeHead(404);
+      res.end("Not found");
+    }
+  });
+  healthServer.listen(port, "0.0.0.0", () => {
+    console.log(`Health server listening on ${port}`);
+  });
+
   await bot.launch();
   console.log("Zohir Helper started.");
 })();
