@@ -2,7 +2,7 @@ require("dotenv").config();
 
 const http = require("node:http");
 const { Telegraf, Markup } = require("telegraf");
-const { Pool } = require("pg");
+const { pool, dbInit } = require("./db");
 const { evaluate } = require("mathjs");
 const sharp = require("sharp");
 
@@ -17,12 +17,6 @@ const OWNERNAME = (process.env.OWNER_USERNAME || "x7fan").replace(/^@/, "");
 const BOTNAME = (process.env.BOT_USERNAME || "").replace(/^@/, "");
 const NEWS_URL = process.env.NEWS_URL || "https://t.me/itfoq_market";
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized: false },
-  connectionTimeoutMillis: 15000,
-  idleTimeoutMillis: 30000
-});
 
 const pendingBroadcast = new Map();
 const activeGames = new Map();
@@ -35,59 +29,6 @@ const mention = (id, name) =>
 
 const isOwner = ctx => String(ctx.from?.id) === OWNER;
 const chatIsGroup = ctx => ["group", "supergroup"].includes(ctx.chat?.type);
-
-async function dbInit() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS users_seen (
-      user_id TEXT PRIMARY KEY,
-      username TEXT,
-      first_name TEXT,
-      seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      private_started BOOLEAN NOT NULL DEFAULT FALSE
-    );
-    CREATE TABLE IF NOT EXISTS groups_seen (
-      chat_id TEXT PRIMARY KEY,
-      title TEXT,
-      active BOOLEAN NOT NULL DEFAULT TRUE,
-      added_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-    CREATE TABLE IF NOT EXISTS user_cache (
-      chat_id TEXT NOT NULL,
-      user_id TEXT NOT NULL,
-      username TEXT,
-      first_name TEXT,
-      PRIMARY KEY(chat_id, user_id)
-    );
-    CREATE TABLE IF NOT EXISTS warnings (
-      id BIGSERIAL PRIMARY KEY,
-      chat_id TEXT NOT NULL,
-      user_id TEXT NOT NULL,
-      reason TEXT DEFAULT '',
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-    CREATE TABLE IF NOT EXISTS joins (
-      chat_id TEXT NOT NULL,
-      user_id TEXT NOT NULL,
-      joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      PRIMARY KEY(chat_id, user_id)
-    );
-    ALTER TABLE users_seen ADD COLUMN IF NOT EXISTS seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
-    ALTER TABLE users_seen ADD COLUMN IF NOT EXISTS private_started BOOLEAN NOT NULL DEFAULT FALSE;
-    CREATE TABLE IF NOT EXISTS member_events (
-      id BIGSERIAL PRIMARY KEY, chat_id TEXT NOT NULL, user_id TEXT NOT NULL,
-      event TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-    CREATE TABLE IF NOT EXISTS speed_scores (
-      id BIGSERIAL PRIMARY KEY, chat_id TEXT NOT NULL, user_id TEXT NOT NULL,
-      username TEXT, first_name TEXT, word TEXT NOT NULL, elapsed_ms INTEGER NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-    CREATE TABLE IF NOT EXISTS game_daily (
-      chat_id TEXT NOT NULL, game_date DATE NOT NULL, slot TEXT NOT NULL,
-      sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY(chat_id,game_date,slot)
-    );
-  `);
-}
 
 async function saveUser(ctx) {
   if (!ctx.from) return;
@@ -206,7 +147,7 @@ const helpText = `
 <code>.ban</code> — guruhdan bloklash
 <code>.unban</code> — blokdan chiqarish
 <code>.kick</code> — guruhdan chiqarish
-<code>.warn</code> — ogohlantirish (3 ta = 10 soat mute)
+<code>.warn</code> — ogohlantirish (3 ta = 10 daqiqa mute)
 <code>.unwarn</code> — oxirgi warnni olib tashlash
 <code>.mute</code> — muddatsiz mute
 <code>.mute 1m</code> — 1 minut mute
@@ -490,7 +431,7 @@ bot.action(/^unmute:(-?\d+):(\d+)$/, async ctx => {
     await unmuteUser(ctx, chatId, userId);
     const member = await ctx.telegram.getChatMember(chatId, userId).catch(() => null);
     const name = member?.user?.first_name || member?.user?.username || "A'zo";
-    await ctx.editMessageText(`${mention(userId, name)} [<code>${userId}</code>] yoza olmaslik rejimiga tushdi 🔇\n\n~ Yana yozishi mumkin ✅`, { parse_mode: "HTML" });
+    await ctx.editMessageText(`${mention(userId, name)} [<code>${userId}</code>] mute bekor qilindi.\n\n~ Yana yozishi mumkin ✅`, { parse_mode: "HTML" });
     await ctx.answerCbQuery("Mute bekor qilindi");
   } catch (error) {
     console.error(error);
@@ -597,7 +538,9 @@ bot.on("message", async ctx => {
     }
 
     if (first === ".admins" || first === "/admins") {
-      return ctx.reply("📢 Guruh adminlari xabardor qilindi.");
+      const admins = await ctx.getChatAdministrators().catch(() => []);
+      const tags = admins.filter(a => !a.user.is_bot).map(a => mention(a.user.id, a.user.first_name));
+      return ctx.reply(tags.length ? `📢 <b>Guruh adminlari:</b>\\n${tags.join(" · ")}` : "Adminlar ro'yxatini olib bo'lmadi.", {parse_mode:"HTML"});
     }
 
     if (first === ".game" || first === "/game") {
@@ -721,7 +664,10 @@ async function infoAction(ctx, type) {
     if (type === "warn") {
       await pool.query("INSERT INTO warnings(chat_id,user_id,reason) VALUES($1,$2,$3)", [String(chatId), String(userId), "Info tugmasi orqali"]);
       const count = await countWarnings(chatId, userId);
-      if (count >= 3) await muteUser({ telegram: ctx.telegram, chat: { id: chatId } }, userId, 36000);
+      if (count >= 3) {
+        await muteUser({ telegram: ctx.telegram, chat: { id: chatId } }, userId, 600);
+        await pool.query("DELETE FROM warnings WHERE chat_id=$1 AND user_id=$2", [String(chatId), String(userId)]);
+      }
       await ctx.answerCbQuery(`Warn berildi (${count}/3)`);
     } else if (type === "mute") {
       await muteUser({ telegram: ctx.telegram, chat: { id: chatId } }, userId);
@@ -809,6 +755,7 @@ async function speedImage(word){
  return sharp(Buffer.from(svg)).png().toBuffer();
 }
 async function beginSpeedGame(chatId,slot){
+ if (activeGames.has(String(chatId))) throw new Error("Bu guruhda o'yin allaqachon davom etmoqda.");
  const day=new Date().toLocaleDateString("en-CA",{timeZone:"Asia/Tashkent"});
  const q=await pool.query("SELECT 1 FROM game_daily WHERE chat_id=$1 AND game_date=$2 AND slot=$3",[String(chatId),day,slot]);
  if(q.rowCount)return;
