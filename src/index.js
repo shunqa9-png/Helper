@@ -27,6 +27,26 @@ const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ({
 const mention = (id, name) =>
   `<a href="tg://user?id=${Number(id)}">${esc(name || "A'zo")}</a>`;
 
+const targetLabel = target => target?.username
+  ? `@${esc(target.username)}`
+  : mention(target?.id, target?.first_name || "A'zo");
+
+function formatTashkentDate(date) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Tashkent", day: "2-digit", month: "2-digit",
+    year: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+  }).formatToParts(date);
+  const v = Object.fromEntries(parts.map(p => [p.type, p.value]));
+  return `${v.day}.${v.month}.${v.year} ${v.hour}:${v.minute}`;
+}
+
+function humanDuration(seconds) {
+  if (seconds % 86400 === 0) return `${seconds / 86400} kun`;
+  if (seconds % 3600 === 0) return `${seconds / 3600} soat`;
+  if (seconds % 60 === 0) return `${seconds / 60} daqiqa`;
+  return `${seconds} soniya`;
+}
+
 const isOwner = ctx => String(ctx.from?.id) === OWNER;
 const chatIsGroup = ctx => ["group", "supergroup"].includes(ctx.chat?.type);
 
@@ -288,7 +308,7 @@ async function moderation(ctx, command) {
   }
 
   const userId = Number(target.id);
-  const display = mention(userId, target.first_name || target.username || "A'zo");
+  const display = targetLabel({ ...target, id: userId });
   const args = String(ctx.message.text || "").trim().split(/\s+/).slice(1);
 
   try {
@@ -324,8 +344,11 @@ async function moderation(ctx, command) {
         if (seconds > 366 * 86400) return ctx.reply("Mute muddati juda uzun.");
       }
       await muteUser(ctx, userId, seconds);
+      const untilLine = seconds
+        ? `\nMuddat: ${humanDuration(seconds)} — ${formatTashkentDate(new Date(Date.now() + seconds * 1000))} gacha`
+        : "\nMuddat: Cheklanmagan";
       return ctx.reply(
-        `${display} [<code>${userId}</code>] yoza olmaslik rejimiga tushdi 🔇\n\n~ Yana yozishi mumkin ✅`,
+        `${display} [<code>${userId}</code>] yoza olmaslik rejimiga tushdi 🔇${untilLine}`,
         {
           parse_mode: "HTML",
           reply_markup: { inline_keyboard: [[{ text: "↩️ Bekor qilish", callback_data: `unmute:${ctx.chat.id}:${userId}` }]] }
@@ -339,21 +362,22 @@ async function moderation(ctx, command) {
     }
 
     if (command === "warn") {
+      const reason = args.join(" ").trim();
       await pool.query(
         "INSERT INTO warnings(chat_id,user_id,reason) VALUES($1,$2,$3)",
-        [String(ctx.chat.id), String(userId), args.join(" ")]
+        [String(ctx.chat.id), String(userId), reason || null]
       );
       const count = await countWarnings(ctx.chat.id, userId);
       if (count >= 3) {
         await muteUser(ctx, userId, 10 * 60);
         await pool.query("DELETE FROM warnings WHERE chat_id=$1 AND user_id=$2", [String(ctx.chat.id), String(userId)]);
         return ctx.reply(
-          `${display} [<code>${userId}</code>] ogohlantirildi (3/3).\n🔇 10 daqiqaga mute qilindi. Hisob 0/3 dan boshlandi.`,
+          `${display} [<code>${userId}</code>] ogohlantirildi (3/3).${reason ? `\nSabab: ${esc(reason)}` : ""}\n🔇 10 daqiqaga mute qilindi. Hisob 0/3 dan boshlandi.`,
           { parse_mode: "HTML", reply_markup: { inline_keyboard: [[{ text: "↩️ Bekor qilish", callback_data: `warnreset:${ctx.chat.id}:${userId}` }]] } }
         );
       }
       return ctx.reply(
-        `${display} [<code>${userId}</code>] ogohlantirildi (${count}/3).`,
+        `${display} [<code>${userId}</code>] ogohlantirildi (${count}/3).${reason ? `\nSabab: ${esc(reason)}` : ""}`,
         {
           parse_mode: "HTML",
           reply_markup: { inline_keyboard: [[{ text: "↩️ Bekor qilish", callback_data: `warnreset:${ctx.chat.id}:${userId}` }]] }
@@ -430,8 +454,8 @@ bot.action(/^unmute:(-?\d+):(\d+)$/, async ctx => {
     }
     await unmuteUser(ctx, chatId, userId);
     const member = await ctx.telegram.getChatMember(chatId, userId).catch(() => null);
-    const name = member?.user?.first_name || member?.user?.username || "A'zo";
-    await ctx.editMessageText(`${mention(userId, name)} [<code>${userId}</code>] mute bekor qilindi.\n\n~ Yana yozishi mumkin ✅`, { parse_mode: "HTML" });
+    const label = targetLabel({ id: userId, username: member?.user?.username, first_name: member?.user?.first_name });
+    await ctx.editMessageText(`${label} [<code>${userId}</code>] mute bekor qilindi.\n\n~ Yana yozishi mumkin ✅`, { parse_mode: "HTML" });
     await ctx.answerCbQuery("Mute bekor qilindi");
   } catch (error) {
     console.error(error);
@@ -477,9 +501,12 @@ bot.action(/^warnreset:(-?\d+):(\d+)$/, async ctx => {
       return ctx.answerCbQuery("Faqat adminlar.", { show_alert: true });
     }
     await pool.query("DELETE FROM warnings WHERE chat_id=$1 AND user_id=$2", [String(chatId), String(userId)]);
+    if (String(ctx.callbackQuery?.message?.text || "").includes("10 daqiqaga mute qilindi")) {
+      await unmuteUser(ctx, chatId, userId);
+    }
     const member = await ctx.telegram.getChatMember(chatId, userId).catch(() => null);
-    const name = member?.user?.first_name || member?.user?.username || "A'zo";
-    await ctx.editMessageText(`${mention(userId,name)} [<code>${userId}</code>] ogohlantirish bekor qilindi (0/3).`, {parse_mode:"HTML"});
+    const label = targetLabel({ id: userId, username: member?.user?.username, first_name: member?.user?.first_name });
+    await ctx.editMessageText(`${label} [<code>${userId}</code>] ogohlantirish bekor qilindi (0/3).`, {parse_mode:"HTML"});
     await ctx.answerCbQuery("Warn 0/3 qilindi");
   } catch (error) {
     console.error(error);
